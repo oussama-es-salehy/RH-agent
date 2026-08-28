@@ -1,7 +1,7 @@
 """Recherche d'offre sans appeler PostgreSQL si non connecté."""
 from typing import Any
 
-from services.postgres_client import db_service
+from services.supabase_client import db_service
 from store import memory_store
 
 

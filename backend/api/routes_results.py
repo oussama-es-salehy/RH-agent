@@ -6,7 +6,7 @@ from fastapi.responses import StreamingResponse
 
 from models.job import JobCreate
 from services.job_resolver import resolve_job
-from services.postgres_client import db_service
+from services.supabase_client import db_service
 from store import memory_store
 
 router = APIRouter(prefix="/api/jobs", tags=["results"])

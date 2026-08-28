@@ -32,6 +32,45 @@ async def _resolve_jd(
     return await analyze_job_description(jd_text, llm, cache_key=cache_key)
 
 
+def _fallback(
+    reason: str,
+    jd_data: dict[str, Any],
+    job_title: str | None,
+) -> dict[str, Any]:
+    """
+    Réponse de repli lorsque l'analyse LLM échoue.
+
+    ⚠️ Constat F-02 de l'audit : ce repli produit aujourd'hui un statut
+    « Rejeté » alors qu'aucun jugement n'a été porté sur le candidat. Une panne
+    technique devient donc indiscernable d'un vrai rejet. À corriger par un
+    statut « À traiter » distinct (lot P0).
+    """
+    config = get_offre_config(job_title)
+    criteres = config["criteres"].keys()
+    return {
+        "name": "Erreur",
+        "score_global": 0,
+        "scores_criteres": {nom: 0 for nom in criteres},
+        "scores_domaines": {nom: 0 for nom in criteres},
+        "statut": "Rejeté",
+        "tag": "Insuffisant",
+        "recommandation": "Rejeter",
+        "summary": f"Fallback scoring — {reason}",
+        "justification": f"Fallback scoring — {reason}",
+        "points_forts": [],
+        "points_faibles": [],
+        "competences_detectees": [],
+        "annees_experience": None,
+        "dernier_diplome": "",
+        "langues_detectees": [],
+        "ponderations_appliquees": {k: v["poids"] for k, v in config["criteres"].items()},
+        "seuil_qualifie": config.get("seuil_qualifie", 70),
+        "seuil_rejete": config.get("seuil_rejete", 50),
+        "fallback_mode": True,
+        "jd_analysis": jd_data,
+    }
+
+
 async def _analyze_one_cv(
     file_bytes: bytes,
     ext: str,
@@ -40,104 +79,18 @@ async def _analyze_one_cv(
     llm: GeminiClient,
     job_title: str | None = None,
 ) -> dict[str, Any]:
-    cv_text = await _get_cv_text(file_bytes, ext)
-
     if not settings.gemini_api_key:
         raise ValueError("GEMINI_API_KEY manquante dans .env")
-    # Build a minimal fallback response used when LLM or downstream steps fail
-    def _fallback(reason: str, partial: dict[str, Any] | None = None) -> dict[str, Any]:
-        config = get_offre_config(job_title)
-        criteres = config["criteres"].keys()
-        base = {
-            "name": "Erreur",
-            "score_global": 0,
-            "scores_criteres": {nom: 0 for nom in criteres},
-            "scores_domaines": {nom: 0 for nom in criteres},
-            "statut": "Rejeté",
-            "tag": "Insuffisant",
-            "recommandation": "Rejeter",
-            "summary": f"Fallback scoring — {reason}",
-            "justification": f"Fallback scoring — {reason}",
-            "points_forts": [],
-            "points_faibles": [],
-            "competences_detectees": [],
-            "annees_experience": None,
-            "dernier_diplome": "",
-            "langues_detectees": [],
-            "ponderations_appliquees": {k: v["poids"] for k, v in config["criteres"].items()},
-            "seuil_qualifie": config.get("seuil_qualifie", 70),
-            "seuil_rejete": config.get("seuil_rejete", 50),
-            "fallback_mode": True,
-            "jd_analysis": jd_data,
-        }
-        if partial:
-            base.update(partial)
-            # Ensure name exists
-            base["name"] = base.get("name") or base.get("nom_complet") or "Candidat"
-        return base
 
-    # Analyse: try single-shot first, but degrade gracefully on any error
-    if settings.openrouter_single_shot:
-        try:
-            return await analyze_cv_single_shot(
-                cv_text, jd_text, jd_data, llm, job_title=job_title
-            )
-        except Exception as e:
-            logger.warning("single_shot analysis failed, using fallback: %s", e)
-            # Attempt to salvage identity and basic fields by running a lightweight parse
-            try:
-                from agents.cv_parser import parse_cv
-
-                cv_data = await parse_cv(cv_text, llm)
-                partial = {
-                    "name": cv_data.get("nom_complet") or cv_data.get("name"),
-                    "email": cv_data.get("email"),
-                    "competences_detectees": cv_data.get("competences", []) or cv_data.get("competences_detectees", []),
-                    "annees_experience": cv_data.get("annees_experience"),
-                }
-                return _fallback(str(e), partial)
-            except Exception:
-                return _fallback(str(e))
-
-    # Mode multi-appels (legacy) — reste compatible
-    from agents.cv_parser import parse_cv
-    from agents.scorer import score_candidate
-    from agents.summarizer import generate_summary
+    cv_text = await _get_cv_text(file_bytes, ext)
 
     try:
-        cv_data = await parse_cv(cv_text, llm)
+        return await analyze_cv_single_shot(
+            cv_text, jd_text, jd_data, llm, job_title=job_title
+        )
     except Exception as e:
-        logger.warning("parse_cv failed, returning fallback: %s", e)
-        return _fallback(str(e))
-
-    try:
-        score = await score_candidate(cv_data, jd_data, llm)
-    except Exception as e:
-        logger.warning("score_candidate failed, returning fallback with partial data: %s", e)
-        partial = {
-            "name": cv_data.get("nom_complet") or cv_data.get("name"),
-            "email": cv_data.get("email"),
-            "competences_detectees": cv_data.get("competences", []) or cv_data.get("competences_detectees", []),
-            "annees_experience": cv_data.get("annees_experience"),
-        }
-        return _fallback(str(e), partial)
-
-    try:
-        summary = await generate_summary(cv_data, score, llm)
-    except Exception as e:
-        logger.warning("generate_summary failed, proceeding without summary: %s", e)
-        summary = ""
-
-    nom = cv_data.get("nom_complet") or cv_data.get("name") or "Candidat"
-    return {
-        **cv_data,
-        **score,
-        "summary": summary,
-        "name": nom,
-        "email": cv_data.get("email"),
-        "jd_analysis": jd_data,
-        "fallback_mode": False,
-    }
+        logger.warning("single_shot analysis failed, using fallback: %s", e)
+        return _fallback(str(e), jd_data, job_title)
 
 
 async def run_batch(

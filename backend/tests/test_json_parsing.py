@@ -1,6 +1,6 @@
 import pytest
 
-from services.openrouter_client import extract_json
+from services.json_utils import extract_json
 
 
 def test_extract_json_handles_trailing_commas_and_markdown_code_fence():

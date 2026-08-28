@@ -6,7 +6,7 @@ from agents.aggregator import jd_from_batch, run_batch
 from config import settings
 from services.gemini_client import GeminiRateLimitError
 from services.job_resolver import resolve_job
-from services.postgres_client import db_service
+from services.supabase_client import db_service
 from store import memory_store
 
 router = APIRouter(prefix="/api/jobs", tags=["analyze"])

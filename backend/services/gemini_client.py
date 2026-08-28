@@ -10,7 +10,7 @@ from google import genai
 from google.genai import types
 
 from config import settings
-from services.openrouter_client import extract_json
+from services.json_utils import extract_json
 
 logger = logging.getLogger(__name__)
 
