@@ -1,0 +1,16 @@
+.env
+frontend/.env
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+backend/.venv/
+node_modules/
+frontend/dist/
+*.egg-info/
+.pytest_cache/
+
+# Archives locales (CV reels, sorties de test) - jamais versionnees
+archive/
+*.pdf
+test_scoring_result*.json
