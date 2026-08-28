@@ -8,7 +8,7 @@
 
 L'**Agentic CV Analyzer** est une application full-stack qui automatise le recrutement en analysant des CVs (PDF/DOCX) par rapport à une fiche de poste, calcule un score de compatibilité multi-critères pour chaque candidat, et présente les résultats dans un dashboard détaillé avec radar de compétences, classement et filtres.
 
-L'architecture repose sur un **pipeline agentique** : chaque CV passe par une chaîne d'agents IA spécialisés (extraction → analyse → scoring → agrégation) orchestrés via l'API Claude.
+L'architecture repose sur un **pipeline agentique** : chaque CV passe par une chaîne d'étapes spécialisées (extraction → analyse de la fiche de poste → scoring pondéré) orchestrées via l'API Gemini. Le modèle note chaque critère ; la pondération et les seuils sont calculés en Python (`agents/scoring_config.py`).
 
 ---
 
@@ -30,7 +30,7 @@ L'architecture repose sur un **pipeline agentique** : chaque CV passe par une ch
        ▼                    ▼
 ┌─────────────┐    ┌────────────────┐
 │ Agent       │    │ Agent Analyse  │
-│ Parseur     │    │ Job Description│  ← Claude API
+│ Parseur     │    │ Job Description│  ← Gemini API
 │ de CV       │    │ (extraction    │
 │ (structuré) │    │  compétences   │
 └──────┬──────┘    │  requises)     │
@@ -38,7 +38,7 @@ L'architecture repose sur un **pipeline agentique** : chaque CV passe par une ch
        └─────────┬─────────┘
                  ▼
 ┌────────────────────────────────────┐
-│         Agent Scoring              │  ← Claude API
+│         Agent Scoring              │  ← Gemini API
 │  Score global + scores par domaine │
 │  (React, Node, Python, SQL, DevOps)│
 └────────────────┬───────────────────┘
@@ -71,15 +71,15 @@ L'architecture repose sur un **pipeline agentique** : chaque CV passe par une ch
 | Couche | Technologie | Rôle |
 |--------|-------------|------|
 | **Backend** | FastAPI (Python 3.11+) | API REST, orchestration des agents |
-| **IA / LLM** | Claude API (`claude-sonnet-4-20250514`) | Analyse, scoring, résumés |
+| **IA / LLM** | Gemini (`gemini-2.5-flash`) | Analyse de la fiche de poste et scoring des CVs |
 | **Parsing PDF** | PyMuPDF (`fitz`) + Image OCR | Extraction texte des CVs PDF (convertir en images) |
 | **Parsing DOCX** | `python-docx` + Image OCR | Extraction texte des CVs Word (convertir en images) |
 | **Extraction Données (Images)** | Google Gemma 4 31B (OpenRouter) | Extraction de données à partir d'images [https://openrouter.ai/google/gemma-4-31b-it:free](https://openrouter.ai/google/gemma-4-31b-it:free) |
 | **Base de données** | Supabase (PostgreSQL) | Stockage candidats, scores, résultats |
 | **Frontend** | React + Tailwind CSS | Dashboard interactif |
 | **Charts** | SVG natif / Recharts | Radar compétences, barres de score |
-| **Auth** | Supabase Auth | Gestion utilisateurs recruteurs |
-| **LLM Principal** | Qwen Qwen3 Coder 480B (OpenRouter) | Tous les autres traitements dans le système [https://openrouter.ai/qwen/qwen3-coder:free](https://openrouter.ai/qwen/qwen3-coder:free) |
+| **Auth** | ⚠️ Aucune — à implémenter (constat F-06) | Toutes les routes sont ouvertes |
+| **Calcul du score** | Python déterministe | Pondérations et seuils par offre (`agents/scoring_config.py`) |
 | **Déploiement** | Docker + Render / Railway | Containerisation et hébergement |
 
 ---
@@ -92,16 +92,15 @@ cv-analyzer/
 │   ├── main.py                  # Point d'entrée FastAPI
 │   ├── agents/
 │   │   ├── extractor.py         # Agent extraction PDF/DOCX
-│   │   ├── cv_parser.py         # Agent structuration CV
 │   │   ├── jd_analyzer.py       # Agent analyse Job Description
-│   │   ├── scorer.py            # Agent scoring multi-critères
-│   │   ├── summarizer.py        # Agent résumé candidat
-│   │   └── aggregator.py        # Agrégateur des résultats agents
+│   │   ├── scoring_config.py    # Critères pondérés et seuils par offre
+│   │   ├── single_shot.py       # Scoring d'un CV en une requête LLM
+│   │   └── aggregator.py        # Orchestration du lot
 │   ├── models/
-│   │   ├── candidate.py         # Modèle Pydantic candidat
-│   │   └── job.py               # Modèle Pydantic job description
+│   │   └── job.py               # Modèle Pydantic de création d'offre
 │   ├── services/
-│   │   ├── claude_client.py     # Wrapper API Claude
+│   │   ├── gemini_client.py     # Client Gemini (scoring)
+│   │   ├── json_utils.py        # Extraction JSON robuste des réponses LLM
 │   │   ├── file_parser.py       # Parsing PDF + DOCX
 │   │   └── supabase_client.py   # Client base de données
 │   ├── api/
@@ -141,7 +140,7 @@ cv-analyzer/
 - Python 3.11+
 - Node.js 18+
 - Docker & Docker Compose (optionnel)
-- Compte Anthropic (clé API Claude)
+- Compte Google AI Studio (clé API Gemini)
 - Compte Supabase (gratuit suffisant pour commencer)
 
 ### 1. Cloner le dépôt
@@ -156,16 +155,13 @@ cd cv-analyzer
 Copier `.env.example` en `.env` et remplir :
 
 ```env
-# OpenRouter API (pour Gemma 4 31B et Qwen Qwen3 Coder)
+# OpenRouter API (Gemma 4 31B — extraction par image uniquement, désactivée par défaut)
 OPENROUTER_API_KEY=sk-or-...
 
 # Gemma 4 31B - Extraction de données depuis images
 GEMMA_MODEL=google/gemma-4-31b-it:free
 GEMMA_API_ENDPOINT=https://openrouter.ai/api/v1/chat/completions
 
-# Qwen Qwen3 Coder - Tous les autres traitements
-QWEN_MODEL=qwen/qwen3-coder:free
-QWEN_API_ENDPOINT=https://openrouter.ai/api/v1/chat/completions
 
 # Supabase
 SUPABASE_URL=https://xxxx.supabase.co
@@ -179,7 +175,7 @@ ENABLE_IMAGE_EXTRACTION=true
 
 **Important**: 
 - 🖼️ **Google Gemma 4 31B** : Utilisé exclusivement pour extraire des données à partir d'images (PDF/WORD convertis)
-- ⚙️ **Qwen Qwen3 Coder 480B** : Utilisé pour tous les autres traitements du système (parsing, analyse, scoring, agrégation)
+- ⚙️ **Gemini 2.5 Flash** : analyse de la fiche de poste et notation des CVs par critère
 
 ### 3. Backend (FastAPI)
 
@@ -225,8 +221,8 @@ Extraction de données depuis images
 Structured JSON Data
        │
        ▼
-Qwen Qwen3 Coder 480B (OpenRouter)
-Analyse & Traitement système
+Gemini 2.5 Flash
+Notation par critère
        │
        ▼
 Results & Storage
@@ -256,12 +252,10 @@ def convert_document_to_images(file_path: str) -> list[bytes]:
             images.append(pix.tobytes("png"))
         return images
     elif file_path.endswith('.docx'):
-        from docx2pdf import convert
-        from PIL import Image
-        import pdf2image
-        # Convertir DOCX en PDF puis en images
-        convert(file_path, file_path.replace('.docx', '.pdf'))
-        return convert_pdf_to_images(file_path.replace('.docx', '.pdf'))
+        # Le texte est extrait par python-docx, remis en page dans un PDF
+        # en mémoire, puis rastérisé — PyMuPDF suffit, aucune dépendance
+        # externe (ni poppler, ni LibreOffice). Cf. services/file_parser.py
+        return docx_to_images(file_bytes)
 
 # Extraire données via Gemma 4 31B
 async def extract_data_from_images(images: list[bytes], api_key: str) -> dict:
@@ -319,199 +313,75 @@ Retourne un JSON structuré avec:
     return {"images_processed": len(images), "extracted_data": results}
 ```
 
-### 2️⃣ Traitement Principal (Qwen Qwen3 Coder 480B)
+### 2️⃣ Notation du CV (Gemini 2.5 Flash)
 
-**Tous les autres traitements du système utilisent Qwen Qwen3 Coder 480B**
-
-```python
-# agents/qwen_processor.py
-import httpx
-import json
-
-async def process_with_qwen(task: str, data: dict, api_key: str) -> dict:
-    """
-    Utiliser Qwen Qwen3 Coder 480B pour tous les autres traitements
-    API: https://openrouter.ai/qwen/qwen3-coder:free
-    
-    Tasks:
-    - CV parsing & structuration
-    - JD analysis & requirements extraction
-    - Candidate scoring & evaluation
-    - Results aggregation
-    """
-    client = httpx.AsyncClient(timeout=60.0)
-    
-    system_prompts = {
-        "parse_cv": """Tu es un expert en extraction et structuration de CVs.
-Analyse les données extraites et retourne un JSON avec:
-- Informations personnelles
-- Expériences professionnelles
-- Compétences techniques (avec niveaux)
-- Formations
-- Certifications
-""",
-        "analyze_jd": """Tu es un expert RH. Analyse la fiche de poste et extrais:
-- Titre du poste
-- Compétences requises (technique + soft)
-- Niveau d'expérience attendu
-- Critères de sélection
-""",
-        "score_candidate": """Tu es un évaluateur RH expert. Score le candidat:
-- Score global (0-100)
-- Scores par domaine
-- Points forts/faibles
-- Recommandation (Entretien/Considérer/Rejeter)
-""",
-        "aggregate_results": """Agrège et synthétise les résultats du pipeline"""
-    }
-    
-    payload = {
-        "model": "qwen/qwen3-coder:free",
-        "messages": [
-            {
-                "role": "user",
-                "content": json.dumps(data, ensure_ascii=False)
-            }
-        ],
-        "system": system_prompts.get(task, "")
-    }
-    
-    response = await client.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        json=payload,
-        headers={"Authorization": f"Bearer {api_key}"}
-    )
-    
-    if response.status_code == 200:
-        return {"success": True, "result": response.json()["choices"][0]["message"]["content"]}
-    else:
-        return {"success": False, "error": response.text}
-```
-
----
-
-## 🤖 Pipeline Agentique — Détail d'implémentation
-
-### Étape 1 — Extraction du texte brut
+Le scoring se fait en **une seule requête LLM** par CV (`agents/single_shot.py`).
+Le prompt système est construit dynamiquement à partir des critères pondérés de
+l'offre définis dans `agents/scoring_config.py`.
 
 ```python
-# agents/extractor.py
-import fitz  # PyMuPDF
-
-def extract_pdf(file_bytes: bytes) -> str:
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
-    return "\n".join(page.get_text() for page in doc)
-
-def extract_docx(file_bytes: bytes) -> str:
-    from docx import Document
-    import io
-    doc = Document(io.BytesIO(file_bytes))
-    return "\n".join(p.text for p in doc.paragraphs)
-```
-
-### Étape 2 — Analyse de la Job Description
-
-```python
-# agents/jd_analyzer.py
-SYSTEM_JD = """
-Tu es un expert RH. Extrais de la fiche de poste :
-- Titre du poste
-- Compétences techniques requises (liste avec niveau attendu 0-100)
-- Compétences soft skills requises
-- Années d'expérience minimales
-- Critères éliminatoires
-Réponds uniquement en JSON valide.
-"""
-
-async def analyze_job_description(jd_text: str, client) -> dict:
-    response = await client.messages.create(
-        model="claude-sonnet-4-20250514",
-        max_tokens=1000,
-        system=SYSTEM_JD,
-        messages=[{"role": "user", "content": jd_text}]
-    )
-    return json.loads(response.content[0].text)
-```
-
-### Étape 3 — Structuration du CV
-
-```python
-# agents/cv_parser.py
-SYSTEM_CV = """
-Tu es un parseur de CV. Extrais et structure en JSON :
-- Nom complet, email, téléphone
-- Années d'expérience totales
-- Compétences techniques avec niveau estimé (0-100)
-- Historique de postes (titre, durée, technologies)
-- Formations et certifications
-Réponds uniquement en JSON valide.
-"""
-```
-
-### Étape 4 — Scoring multi-critères
-
-Le scoring utilise Claude pour comparer le CV structuré avec les exigences de la JD et retourner un score global + par domaine :
-
-```python
-# agents/scorer.py
-SYSTEM_SCORE = """
-Tu es un évaluateur RH expert. Compare ce CV avec les exigences du poste.
-Retourne un JSON avec :
+# agents/single_shot.py — schema demande au modele
 {
-  "score_global": <0-100>,
-  "scores_domaines": {
-    "<competence>": <0-100>,
-    ...
-  },
-  "points_forts": ["..."],
-  "points_faibles": ["..."],
-  "tag": "Excellent|Très bon|Bon|Moyen|Insuffisant",
-  "recommandation": "Entretien|À considérer|Rejeter"
+  "nom_complet": "...", "email": "...", "telephone": "...",
+  "scores_criteres": {"stack_technique": 85, "projets_experience": 90, ...},
+  "points_forts": [...], "points_faibles": [...],
+  "justification": "...", "competences_detectees": [...],
+  "annees_experience": 3, "dernier_diplome": "...", "langues_detectees": [...]
 }
-Sois objectif et base-toi uniquement sur les données fournies.
-"""
-
-async def score_candidate(cv_data: dict, jd_data: dict, client) -> dict:
-    prompt = f"""
-    JOB DESCRIPTION ANALYSÉE:
-    {json.dumps(jd_data, ensure_ascii=False)}
-
-    CV CANDIDAT:
-    {json.dumps(cv_data, ensure_ascii=False)}
-    """
-    response = await client.messages.create(
-        model="claude-sonnet-4-20250514",
-        max_tokens=1000,
-        system=SYSTEM_SCORE,
-        messages=[{"role": "user", "content": prompt}]
-    )
-    return json.loads(response.content[0].text)
 ```
 
-### Étape 5 — Orchestration complète
-
-```python
-# agents/aggregator.py
-async def run_pipeline(cv_file: bytes, cv_ext: str, jd_text: str, client) -> dict:
-    # 1. Extraction texte
-    raw = extract_pdf(cv_file) if cv_ext == "pdf" else extract_docx(cv_file)
-
-    # 2. Parsing CV en parallèle avec analyse JD
-    cv_data, jd_data = await asyncio.gather(
-        parse_cv(raw, client),
-        analyze_job_description(jd_text, client)
-    )
-
-    # 3. Scoring
-    score = await score_candidate(cv_data, jd_data, client)
-
-    # 4. Résumé
-    summary = await generate_summary(cv_data, score, client)
-
-    return {**cv_data, **score, "summary": summary}
-```
+**Le modèle ne calcule jamais le score global.** Il note uniquement chaque
+critère de 0 à 100 ; la pondération, les seuils et le statut sont appliqués en
+Python, ce qui rend le résultat vérifiable et reproductible.
 
 ---
+
+## 🤖 Chaîne de traitement — détail d'implémentation
+
+### Étape 1 — Extraction du texte
+
+`services/file_parser.py` — PyMuPDF pour les PDF, `python-docx` pour les DOCX.
+Si `ENABLE_IMAGE_EXTRACTION=true`, le document est d'abord rastérisé puis confié
+à Gemma via OpenRouter (`agents/image_extractor.py`).
+
+### Étape 2 — Analyse de la fiche de poste
+
+`agents/jd_analyzer.py` — un appel Gemini extrait `competences_techniques`,
+`soft_skills`, `annees_experience_min` et `criteres_eliminatoires`.
+Le résultat est mis en cache par offre.
+
+> ⚠️ Constat F-09 de l'audit : ces données sont produites mais ne sont pas
+> encore exploitées par le scoring. Les critères éliminatoires ne sont donc
+> pas appliqués.
+
+### Étape 3 — Notation par critère
+
+`agents/single_shot.py` — une requête Gemini par CV, prompt construit à partir
+de la grille de l'offre.
+
+### Étape 4 — Calcul du score pondéré
+
+`agents/scoring_config.py` — code déterministe, sans LLM :
+
+```python
+def compute_score_from_criteres(scores_criteres: dict, config: dict) -> int:
+    """score_global = Σ (score_critere × poids_critere / total_poids)"""
+
+def determine_statut(score: int, config: dict) -> str:
+    """Qualifié (≥ seuil_qualifie) | À revoir (≥ seuil_rejete) | Rejeté"""
+```
+
+Chaque offre définit ses propres critères, pondérations et seuils dans
+`OFFRES_CONFIG`. La grille est sélectionnée d'après le titre de l'offre ;
+à défaut, une grille générique s'applique.
+
+### Étape 5 — Orchestration du lot
+
+`agents/aggregator.py` — parcourt les CVs, applique un délai entre les appels,
+et bascule sur une réponse de repli si l'analyse échoue.
+
+> ⚠️ Constat F-02 de l'audit : ce repli produit aujourd'hui un statut
+> « Rejeté », rendant une panne technique indiscernable d'un vrai rejet.
 
 ## 🎨 Dashboard Frontend
 
@@ -590,7 +460,7 @@ CREATE INDEX idx_candidates_score ON candidates(score_global DESC);
 **Sécurité**
 - Validation du type MIME des fichiers uploadés (PDF/DOCX uniquement)
 - Limite de taille par fichier (10 Mo max)
-- Clé API Anthropic stockée côté serveur uniquement, jamais exposée au frontend
+- Clés API (Gemini, OpenRouter, Supabase) stockées côté serveur uniquement, jamais exposées au frontend
 
 ---
 
@@ -611,4 +481,4 @@ MIT — Libre d'utilisation, modification et distribution.
 
 ---
 
-*Construit avec Claude API · FastAPI · React · Supabase*
+*Construit avec Gemini · FastAPI · React · Supabase*
