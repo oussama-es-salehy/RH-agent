@@ -1,15 +1,22 @@
 const FILTERS = [
-  { id: 'all', label: 'Tous' },
-  { id: 'Qualifié', label: '✅ Qualifié' },
-  { id: 'À revoir', label: '⚠️ À revoir' },
-  { id: 'Rejeté', label: '❌ Rejeté' },
+  { id: 'all', label: 'Toutes' },
+  { id: 'Retenu', label: '✅ Retenues' },
+  { id: 'Sous le seuil', label: '⬇️ Sous le seuil' },
+  { id: 'incomplete', label: '⚠️ Grille incomplète' },
+  { id: 'echec', label: '⏻ En échec' },
 ]
 
-export function filterCandidates(candidates, filter) {
-  if (!candidates) return []
-  if (filter === 'all') return candidates
-  // Filtrage par statut pondéré (Qualifié / À revoir / Rejeté)
-  return candidates.filter((c) => c.statut === filter)
+/**
+ * Un filtre n'est qu'une vue : rien n'est jamais retiré du jeu de données,
+ * y compris un dossier sous le seuil ou une évaluation en panne.
+ */
+export function filterCandidates(candidatures, filtre) {
+  if (!candidatures) return []
+  if (filtre === 'all') return candidatures
+  if (filtre === 'echec') return candidatures.filter((c) => c.etat === 'echec')
+  if (filtre === 'incomplete')
+    return candidatures.filter((c) => (c.criteres_manquants || []).length > 0)
+  return candidatures.filter((c) => c.statut === filtre)
 }
 
 export default function FilterBar({ active, onChange }) {

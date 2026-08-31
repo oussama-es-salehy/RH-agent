@@ -1,150 +1,207 @@
+"""
+Orchestration du lot : ingestion des fichiers puis évaluation.
+
+Les deux phases sont séparées volontairement. L'ingestion persiste le
+texte du CV avant toute évaluation, ce qui permet de reprendre un échec
+ou de compléter un critère ajouté plus tard sans redemander le fichier.
+
+Chaque candidature est traitée isolément : un échec la marque et le lot
+continue.
+"""
+from __future__ import annotations
+
 import asyncio
 import logging
+import re
 from typing import Any
 
+from agents.evaluator import evaluer
 from agents.extractor import extract_from_bytes
 from agents.image_extractor import extract_data_from_images
-from agents.jd_analyzer import analyze_job_description, get_cached_jd
-from agents.scoring_config import get_offre_config
-from agents.single_shot import analyze_cv_single_shot
+from agents.jd_analyzer import analyze_job_description
 from config import settings
+from services import repository as repo
 from services.file_parser import document_to_images
 from services.gemini_client import GeminiClient, GeminiRateLimitError
 
 logger = logging.getLogger(__name__)
 
+_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 
-async def _get_cv_text(file_bytes: bytes, ext: str) -> str:
+
+async def _texte_du_cv(donnees: bytes, ext: str) -> str:
     if settings.enable_image_extraction:
-        images = document_to_images(file_bytes, ext)
-        image_data = await extract_data_from_images(images)
-        text = image_data.get("merged_text") or ""
-        if text.strip():
-            return text
-    return extract_from_bytes(file_bytes, ext)
+        images = document_to_images(donnees, ext)
+        data = await extract_data_from_images(images)
+        texte = (data.get("merged_text") or "").strip()
+        if texte:
+            return texte
+    return extract_from_bytes(donnees, ext)
 
 
-async def _resolve_jd(
-    jd_text: str, llm: GeminiClient, cache_key: str | None
-) -> dict[str, Any]:
-    if not settings.gemini_api_key:
-        raise ValueError("GEMINI_API_KEY manquante dans .env")
-    return await analyze_job_description(jd_text, llm, cache_key=cache_key)
+def _email_du_texte(texte: str) -> str | None:
+    m = _EMAIL.search(texte or "")
+    return m.group(0).lower() if m else None
 
 
-def _fallback(
-    reason: str,
-    jd_data: dict[str, Any],
-    job_title: str | None,
+# ─── Phase 1 : ingestion ─────────────────────────────────────
+
+
+async def ingerer(
+    job_id: str, fichiers: list[tuple[bytes, str, str]], canal: str = "upload"
 ) -> dict[str, Any]:
     """
-    Réponse de repli lorsque l'analyse LLM échoue.
+    Extrait le texte de chaque fichier et crée les candidatures manquantes.
 
-    ⚠️ Constat F-02 de l'audit : ce repli produit aujourd'hui un statut
-    « Rejeté » alors qu'aucun jugement n'a été porté sur le candidat. Une panne
-    technique devient donc indiscernable d'un vrai rejet. À corriger par un
-    statut « À traiter » distinct (lot P0).
+    Le dédoublonnage se joue ici : l'e-mail est repéré directement dans le
+    texte, sans appel à l'IA, ce qui rend l'opération gratuite et permet
+    de reconnaître un doublon avant même de l'évaluer.
     """
-    config = get_offre_config(job_title)
-    criteres = config["criteres"].keys()
-    return {
-        "name": "Erreur",
-        "score_global": 0,
-        "scores_criteres": {nom: 0 for nom in criteres},
-        "scores_domaines": {nom: 0 for nom in criteres},
-        "statut": "Rejeté",
-        "tag": "Insuffisant",
-        "recommandation": "Rejeter",
-        "summary": f"Fallback scoring — {reason}",
-        "justification": f"Fallback scoring — {reason}",
-        "points_forts": [],
-        "points_faibles": [],
-        "competences_detectees": [],
-        "annees_experience": None,
-        "dernier_diplome": "",
-        "langues_detectees": [],
-        "ponderations_appliquees": {k: v["poids"] for k, v in config["criteres"].items()},
-        "seuil_qualifie": config.get("seuil_qualifie", 70),
-        "seuil_rejete": config.get("seuil_rejete", 50),
-        "fallback_mode": True,
-        "jd_analysis": jd_data,
-    }
+    creees, doublons, illisibles = 0, 0, []
 
-
-async def _analyze_one_cv(
-    file_bytes: bytes,
-    ext: str,
-    jd_text: str,
-    jd_data: dict[str, Any],
-    llm: GeminiClient,
-    job_title: str | None = None,
-) -> dict[str, Any]:
-    if not settings.gemini_api_key:
-        raise ValueError("GEMINI_API_KEY manquante dans .env")
-
-    cv_text = await _get_cv_text(file_bytes, ext)
-
-    try:
-        return await analyze_cv_single_shot(
-            cv_text, jd_text, jd_data, llm, job_title=job_title
-        )
-    except Exception as e:
-        logger.warning("single_shot analysis failed, using fallback: %s", e)
-        return _fallback(str(e), jd_data, job_title)
-
-
-async def run_batch(
-    files: list[tuple[bytes, str]],
-    jd_text: str,
-    job_cache_key: str | None = None,
-    job_title: str | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """
-    Lance le pipeline de scoring pour un batch de CVs.
-
-    Args:
-        files:         Liste de (bytes, extension) pour chaque CV
-        jd_text:       Texte brut de la fiche de poste
-        job_cache_key: Clé de cache pour éviter de ré-analyser la JD
-        job_title:     Titre de l'offre (ex: "Finance", "Développement")
-                       Sert à sélectionner les critères pondérés appropriés
-    """
-    llm = GeminiClient()
-    jd_data = await _resolve_jd(jd_text, llm, job_cache_key)
-
-    results: list[dict[str, Any]] = []
-    for file_bytes, ext in files:
+    for donnees, ext, nom_fichier in fichiers:
         try:
-            result = await _analyze_one_cv(
-                file_bytes, ext, jd_text, jd_data, llm, job_title=job_title
-            )
-            results.append(result)
-        except GeminiRateLimitError:
-            raise
+            texte = await _texte_du_cv(donnees, ext)
         except Exception as e:
-            results.append(
+            logger.warning("Extraction impossible pour %s : %s", nom_fichier, e)
+            illisibles.append({"fichier": nom_fichier, "erreur": str(e)[:300]})
+            continue
+
+        if not (texte or "").strip():
+            illisibles.append(
                 {
-                    "name": "Erreur",
-                    "score_global": 0,
-                    "statut": "Rejeté",
-                    "tag": "Insuffisant",
-                    "recommandation": "Rejeter",
-                    "summary": str(e),
-                    "error": str(e),
+                    "fichier": nom_fichier,
+                    "erreur": "Aucun texte exploitable (PDF probablement scanné).",
                 }
             )
-        if len(files) > 1:
+            continue
+
+        cv_hash = repo.hash_fichier(donnees)
+        email = _email_du_texte(texte)
+        empreinte = repo.empreinte_de(email, cv_hash)
+
+        _, cree = repo.enregistrer_candidature(
+            job_id=job_id,
+            empreinte=empreinte,
+            identite={"nom": None, "email": email, "telephone": None},
+            cv_texte=texte,
+            cv_hash=cv_hash,
+            canal=f"{canal}:{nom_fichier}",
+        )
+        if cree:
+            creees += 1
+        else:
+            doublons += 1
+
+    return {"creees": creees, "doublons_ignores": doublons, "illisibles": illisibles}
+
+
+# ─── Phase 2 : évaluation ────────────────────────────────────
+
+
+async def _evaluer_une(
+    cand: dict,
+    criteres: list[dict],
+    jd_texte: str,
+    llm: GeminiClient,
+    grille_version: int,
+    avec_identite: bool,
+) -> None:
+    resultat = await evaluer(
+        cv_texte=cand.get("cv_texte") or "",
+        jd_texte=jd_texte,
+        criteres=criteres,
+        client=llm,
+        avec_identite=avec_identite,
+    )
+    if not resultat["criteres"]:
+        raise RuntimeError("Le modèle n'a renvoyé aucune note exploitable.")
+    repo.enregistrer_evaluations(cand, criteres, resultat, grille_version)
+
+
+async def evaluer_lot(
+    job_id: str,
+    seulement: list[str] | None = None,
+    inclure_completions: bool = True,
+) -> dict[str, Any]:
+    """
+    Évalue les candidatures qui en ont besoin.
+
+    Args:
+        seulement:  restreint à ces identifiants de candidature (reprise ciblée).
+        inclure_completions: si vrai, complète aussi les candidatures déjà
+            évaluées auxquelles il manque un critère ajouté depuis. Seuls les
+            critères manquants sont redemandés, jamais le CV entier.
+    """
+    job = repo.resolve_job(job_id)
+    if job is None:
+        raise ValueError("Offre introuvable")
+
+    criteres = repo.lire_grille(job_id)
+    if not criteres:
+        raise ValueError("Cette offre n'a pas encore de grille d'évaluation.")
+
+    if not settings.gemini_api_key:
+        raise ValueError("GEMINI_API_KEY manquante dans .env")
+
+    grille_version = int(job.get("grille_version") or 1)
+    jd_texte = job.get("description") or ""
+    llm = GeminiClient()
+
+    # Analyse de la fiche de poste — une fois pour le lot, mise en cache.
+    jd_structured: dict[str, Any] = {}
+    try:
+        jd_structured = await analyze_job_description(jd_texte, llm, cache_key=job_id)
+        repo.backend().update_job_structured(job_id, jd_structured)
+    except Exception as e:
+        logger.warning("Analyse de la fiche de poste indisponible : %s", e)
+
+    etat = repo.classement(job_id)
+    par_id = {c["id"]: c for c in repo.backend().list_candidatures(job_id)}
+
+    travail: list[tuple[dict, list[dict], bool]] = []
+    for ligne in etat["candidatures"]:
+        if seulement and ligne["id"] not in seulement:
+            continue
+        cand = par_id.get(ligne["id"])
+        if cand is None:
+            continue
+
+        if ligne["etat"] in (repo.ETAT_EN_ATTENTE, repo.ETAT_ECHEC):
+            travail.append((cand, criteres, True))
+        elif inclure_completions and ligne["criteres_manquants"]:
+            manquants = [c for c in criteres if c["cle"] in ligne["criteres_manquants"]]
+            travail.append((cand, manquants, False))
+
+    evaluees, echecs, interrompu = 0, 0, None
+
+    for cand, criteres_a_faire, avec_identite in travail:
+        try:
+            await _evaluer_une(
+                cand, criteres_a_faire, jd_texte, llm, grille_version, avec_identite
+            )
+            evaluees += 1
+        except GeminiRateLimitError as e:
+            # Inutile de marteler l'API : on arrête là et on rend compte.
+            # Les candidatures déjà traitées sont conservées.
+            repo.marquer_echec(cand, f"Quota IA atteint : {e}")
+            echecs += 1
+            interrompu = str(e)
+            break
+        except Exception as e:
+            logger.warning(
+                "Évaluation en échec pour la candidature %s : %s", cand["id"], e
+            )
+            repo.marquer_echec(cand, str(e))
+            echecs += 1
+
+        if len(travail) > 1:
             await asyncio.sleep(settings.openrouter_request_delay)
 
-    return results, jd_data
-
-
-def jd_from_batch(job_cache_key: str | None, results: list[dict]) -> dict[str, Any]:
-    if job_cache_key:
-        cached = get_cached_jd(job_cache_key)
-        if cached:
-            return cached
-    for r in results:
-        if r.get("jd_analysis"):
-            return r["jd_analysis"]
-    return {}
+    return {
+        "traitees": len(travail),
+        "evaluees": evaluees,
+        "echecs": echecs,
+        "interrompu": interrompu,
+        "jd_structured": jd_structured,
+    }

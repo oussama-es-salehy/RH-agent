@@ -13,10 +13,68 @@ async function parseApiError(res) {
     /* pas du JSON */
   }
   if (res.status === 429) {
-    return 'Limite OpenRouter atteinte. Attendez 1–2 minutes, analysez 1 CV à la fois, ou ajoutez des crédits sur openrouter.ai.'
+    return 'Quota IA atteint. Attendez une à deux minutes, puis relancez les évaluations en échec.'
   }
   return text || `Erreur ${res.status}`
 }
+
+async function call(url, options) {
+  const res = await fetch(`${API}${url}`, options)
+  if (!res.ok) throw new Error(await parseApiError(res))
+  return res.json()
+}
+
+function json(method, body) {
+  return {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }
+}
+
+/* ─── Offres ─────────────────────────────────────────────── */
+
+export const listJobs = () => call('/api/jobs')
+
+export const createJob = (payload) => call('/api/jobs', json('POST', payload))
+
+/* ─── Grille ─────────────────────────────────────────────── */
+
+export const getModeles = () => call('/api/grille/modeles')
+
+export const getGrille = (jobId) => call(`/api/jobs/${jobId}/grille`)
+
+/** Pose la grille complète. Peut demander une réévaluation — la réponse le dit. */
+export const putGrille = (jobId, criteres, seuil) =>
+  call(`/api/jobs/${jobId}/grille`, json('PUT', { criteres, seuil }))
+
+/** Gratuit : aucune réévaluation, aucun appel IA. */
+export const patchPoids = (jobId, poids) =>
+  call(`/api/jobs/${jobId}/poids`, json('PATCH', { poids }))
+
+/** Gratuit : le statut est déduit à la lecture. */
+export const patchSeuil = (jobId, seuil) =>
+  call(`/api/jobs/${jobId}/seuil`, json('PATCH', { seuil }))
+
+/* ─── CVs et évaluations ─────────────────────────────────── */
+
+export async function uploadCvs(jobId, files) {
+  const form = new FormData()
+  for (const f of files) form.append('files', f)
+  return call(`/api/jobs/${jobId}/upload`, { method: 'POST', body: form })
+}
+
+export const runAnalyze = (jobId) =>
+  call(`/api/jobs/${jobId}/analyze`, { method: 'POST' })
+
+/** Reprend les échecs et comble les critères ajoutés depuis. Toujours explicite. */
+export const reevaluer = (jobId, body = {}) =>
+  call(`/api/jobs/${jobId}/reevaluer`, json('POST', body))
+
+export const getFiche = (jobId, candId) =>
+  call(`/api/jobs/${jobId}/results/${candId}`)
+
+/* ─── Classement ─────────────────────────────────────────── */
 
 export function useAnalysis(jobId) {
   const [data, setData] = useState(null)
@@ -28,9 +86,7 @@ export function useAnalysis(jobId) {
     setLoading(true)
     setError(null)
     try {
-      const res = await fetch(`${API}/api/jobs/${jobId}/results`)
-      if (!res.ok) throw new Error(await parseApiError(res))
-      setData(await res.json())
+      setData(await call(`/api/jobs/${jobId}/results`))
     } catch (e) {
       setError(e.message)
     } finally {
@@ -39,37 +95,4 @@ export function useAnalysis(jobId) {
   }, [jobId])
 
   return { data, loading, error, fetchResults, setData }
-}
-
-export async function createJob(title, description) {
-  const res = await fetch(`${API}/api/jobs`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, description }),
-  })
-  if (!res.ok) throw new Error(await parseApiError(res))
-  return res.json()
-}
-
-export async function uploadCvs(jobId, files) {
-  const form = new FormData()
-  for (const f of files) form.append('files', f)
-  const res = await fetch(`${API}/api/jobs/${jobId}/upload`, {
-    method: 'POST',
-    body: form,
-  })
-  if (!res.ok) throw new Error(await parseApiError(res))
-  return res.json()
-}
-
-export async function runAnalyze(jobId) {
-  const res = await fetch(`${API}/api/jobs/${jobId}/analyze`, { method: 'POST' })
-  if (!res.ok) throw new Error(await parseApiError(res))
-  return res.json()
-}
-
-export async function listJobs() {
-  const res = await fetch(`${API}/api/jobs`)
-  if (!res.ok) throw new Error(await parseApiError(res))
-  return res.json()
 }

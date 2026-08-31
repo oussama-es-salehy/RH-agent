@@ -1,83 +1,108 @@
-import { useState, useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import Dashboard from './components/Dashboard'
+import GrilleEditor from './components/GrilleEditor'
+import GrillePage from './components/GrillePage'
 import {
   createJob,
+  getModeles,
+  listJobs,
+  reevaluer,
   runAnalyze,
   uploadCvs,
   useAnalysis,
-  listJobs
 } from './hooks/useAnalysis'
 
 export default function App() {
-  const [view, setView] = useState('home') // 'home', 'dashboard', 'upload'
-  const [jobs, setJobs] = useState([])
-  
-  const [title, setTitle] = useState('')
+  const [vue, setVue] = useState('accueil')
+  const [offres, setOffres] = useState([])
+  const [modeles, setModeles] = useState([])
+
+  const [titre, setTitre] = useState('')
   const [description, setDescription] = useState('')
+  const [criteres, setCriteres] = useState([])
+  const [seuil, setSeuil] = useState(70)
+
   const [jobId, setJobId] = useState(null)
-  const [files, setFiles] = useState([])
-  const [status, setStatus] = useState('')
+  const [fichiers, setFichiers] = useState([])
+  const [statut, setStatut] = useState('')
   const [busy, setBusy] = useState(false)
-  
+
   const { data, loading, error, fetchResults, setData } = useAnalysis(jobId)
 
-  // Fetch jobs on mount
   useEffect(() => {
-    if (view === 'home') {
-      fetchJobs()
-    }
-  }, [view])
+    getModeles()
+      .then((m) => {
+        setModeles(m.modeles)
+        const defaut = m.modeles[0]
+        if (defaut) {
+          setCriteres(defaut.criteres.map(({ cle, libelle, description: d, poids }) => ({
+            cle,
+            libelle,
+            description: d,
+            poids,
+          })))
+          setSeuil(defaut.seuil)
+        }
+      })
+      .catch((e) => setStatut(e.message))
+  }, [])
 
-  // Automatically fetch candidates when entering dashboard
   useEffect(() => {
-    if (view === 'dashboard' && jobId) {
-      fetchResults()
-    }
-  }, [view, jobId, fetchResults])
+    if (vue === 'accueil') listJobs().then(setOffres).catch(console.error)
+  }, [vue])
 
-  const fetchJobs = async () => {
-    try {
-      const allJobs = await listJobs()
-      setJobs(allJobs || [])
-    } catch (err) {
-      console.error(err)
-    }
-  }
+  useEffect(() => {
+    if ((vue === 'classement' || vue === 'grille') && jobId) fetchResults()
+  }, [vue, jobId, fetchResults])
 
-  const handleCreate = async (e) => {
+  const creer = async (e) => {
     e.preventDefault()
     setBusy(true)
-    setStatus('')
+    setStatut('')
     try {
-      const job = await createJob(title, description)
+      const job = await createJob({ title: titre, description, criteres, seuil })
       setJobId(job.id)
-      setStatus(`Offre créée : ${job.id}`)
-      setView('upload')
+      setStatut('Offre créée avec sa grille.')
+      setVue('upload')
     } catch (err) {
-      setStatus(err.message)
+      setStatut(err.message)
     } finally {
       setBusy(false)
     }
   }
 
-  const handleOpenJob = (id) => {
-    setJobId(id)
-    setView('dashboard')
+  const analyser = async () => {
+    if (!jobId || !fichiers.length) return
+    setBusy(true)
+    setStatut('Envoi et évaluation en cours…')
+    try {
+      await uploadCvs(jobId, fichiers)
+      const r = await runAnalyze(jobId)
+      const { ingestion, evaluation } = r
+      setStatut(
+        `${ingestion.creees} candidature(s) créée(s), ${ingestion.doublons_ignores} doublon(s) ignoré(s), ` +
+          `${evaluation.evaluees} évaluée(s), ${evaluation.echecs} en échec.`,
+      )
+      setFichiers([])
+      setVue('classement')
+    } catch (err) {
+      setStatut(err.message)
+    } finally {
+      setBusy(false)
+    }
   }
 
-  const handleUploadAndAnalyze = async () => {
-    if (!jobId || files.length === 0) return
+  const reprendre = async () => {
     setBusy(true)
-    setStatus('Upload et analyse en cours…')
+    setStatut('Reprise en cours…')
     try {
-      await uploadCvs(jobId, files)
-      await runAnalyze(jobId)
-      setStatus(`Analyse terminée`)
-      setFiles([])
+      const r = await reevaluer(jobId, { completions: true })
+      setStatut(
+        `${r.evaluation.evaluees} candidature(s) traitée(s), ${r.evaluation.echecs} encore en échec.`,
+      )
       fetchResults()
-      setView('dashboard')
     } catch (err) {
-      setStatus(err.message)
+      setStatut(err.message)
     } finally {
       setBusy(false)
     }
@@ -85,70 +110,101 @@ export default function App() {
 
   return (
     <div className="min-h-screen">
-      <header className="border-b border-slate-800 bg-slate-900/90 backdrop-blur sticky top-0 z-10">
-        <div className="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between">
-          <h1 
-            className="text-lg font-bold tracking-tight cursor-pointer hover:text-brand-400"
-            onClick={() => { setView('home'); setJobId(null); setData(null); }}
+      <header className="sticky top-0 z-10 border-b border-slate-800 bg-slate-900/90 backdrop-blur">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-4">
+          <h1
+            className="cursor-pointer text-lg font-bold tracking-tight hover:text-brand-400"
+            onClick={() => {
+              setVue('accueil')
+              setJobId(null)
+              setData(null)
+            }}
           >
-            🤖 Agentic CV Analyzer
+            🤖 Notation de candidatures
           </h1>
-          {jobId && (
-            <span className="text-xs text-slate-500 font-mono truncate max-w-[200px]">
-              Offre: {jobId}
-            </span>
+          {data?.job?.title && (
+            <span className="truncate text-xs text-slate-400">{data.job.title}</span>
           )}
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 py-8 space-y-8">
-        
-        {view === 'home' && (
-          <div className="grid md:grid-cols-2 gap-8">
-            <section className="rounded-xl border border-slate-700 bg-slate-900/60 p-6 space-y-4">
-              <h2 className="text-lg font-semibold">Créer une nouvelle offre</h2>
-              <form onSubmit={handleCreate} className="space-y-4">
+      <main className="mx-auto max-w-6xl space-y-8 px-4 py-8">
+        {vue === 'accueil' && (
+          <div className="space-y-8">
+            <section className="rounded-xl border border-slate-700 bg-slate-900/60 p-6">
+              <h2 className="mb-1 text-lg font-semibold">Créer une offre</h2>
+              <p className="mb-5 text-sm text-slate-400">
+                Chaque offre porte sa propre grille : c’est vous qui décidez des critères, de
+                leur importance et du seuil.
+              </p>
+              <form onSubmit={creer} className="space-y-5">
                 <input
                   type="text"
-                  placeholder="Titre du poste"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="Intitulé du poste"
+                  value={titre}
+                  onChange={(e) => setTitre(e.target.value)}
                   required
-                  className="w-full rounded-lg bg-slate-800 border border-slate-600 px-4 py-2"
+                  className="w-full rounded-lg border border-slate-600 bg-slate-800 px-4 py-2"
                 />
                 <textarea
-                  placeholder="Fiche de poste (description complète)"
+                  placeholder="Fiche de poste complète"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   required
-                  rows={6}
-                  className="w-full rounded-lg bg-slate-800 border border-slate-600 px-4 py-2"
+                  rows={5}
+                  className="w-full rounded-lg border border-slate-600 bg-slate-800 px-4 py-2"
                 />
+                <div className="rounded-lg border border-slate-700 bg-slate-900/60 p-5">
+                  <GrilleEditor
+                    criteres={criteres}
+                    seuil={seuil}
+                    onCriteresChange={setCriteres}
+                    onSeuilChange={setSeuil}
+                    modeles={modeles}
+                    onModele={(m) => {
+                      setCriteres(
+                        m.criteres.map(({ cle, libelle, description: d, poids }) => ({
+                          cle,
+                          libelle,
+                          description: d,
+                          poids,
+                        })),
+                      )
+                      setSeuil(m.seuil)
+                    }}
+                  />
+                </div>
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={busy || criteres.length === 0}
                   className="rounded-lg bg-brand-600 px-6 py-2 font-medium hover:bg-brand-700 disabled:opacity-50"
                 >
-                  Créer l&apos;offre
+                  Créer l’offre
                 </button>
               </form>
             </section>
 
-            <section className="rounded-xl border border-slate-700 bg-slate-900/60 p-6 space-y-4">
-              <h2 className="text-lg font-semibold">Offres existantes</h2>
-              {jobs.length === 0 ? (
-                <p className="text-sm text-slate-400">Aucune offre trouvée.</p>
+            <section className="rounded-xl border border-slate-700 bg-slate-900/60 p-6">
+              <h2 className="mb-4 text-lg font-semibold">Offres existantes</h2>
+              {offres.length === 0 ? (
+                <p className="text-sm text-slate-400">Aucune offre pour l’instant.</p>
               ) : (
-                <div className="space-y-3">
-                  {jobs.map(job => (
-                    <div 
-                      key={job.id} 
-                      onClick={() => handleOpenJob(job.id)}
-                      className="p-4 rounded-lg bg-slate-800/50 border border-slate-700 hover:border-brand-500 cursor-pointer transition-colors"
+                <div className="grid gap-3 md:grid-cols-2">
+                  {offres.map((o) => (
+                    <button
+                      key={o.id}
+                      type="button"
+                      onClick={() => {
+                        setJobId(o.id)
+                        setVue('classement')
+                      }}
+                      className="rounded-lg border border-slate-700 bg-slate-800/50 p-4 text-left transition-colors hover:border-brand-500"
                     >
-                      <h3 className="font-medium text-white">{job.title}</h3>
-                      <p className="text-xs text-slate-400 font-mono mt-1">{job.id}</p>
-                    </div>
+                      <h3 className="font-medium text-white">{o.title}</h3>
+                      <p className="mt-1 text-xs text-slate-400">
+                        Seuil {o.seuil ?? 70}/100 · grille v{o.grille_version ?? 1}
+                      </p>
+                    </button>
                   ))}
                 </div>
               )}
@@ -156,49 +212,59 @@ export default function App() {
           </div>
         )}
 
-        {view === 'upload' && (
-          <section className="rounded-xl border border-slate-700 bg-slate-900/60 p-6 space-y-6 max-w-xl mx-auto">
+        {vue === 'upload' && (
+          <section className="mx-auto max-w-xl space-y-6 rounded-xl border border-slate-700 bg-slate-900/60 p-6">
             <div className="flex items-center justify-between">
-              <h2 className="text-lg font-semibold">Ajouter de nouveaux CVs</h2>
-              <button
-                onClick={() => setView('dashboard')}
-                className="text-sm text-slate-400 hover:text-white"
-              >
-                Retour aux candidats
-              </button>
-            </div>
-            
-            <div className="space-y-4">
-              <input
-                type="file"
-                accept=".pdf,.docx"
-                multiple
-                onChange={(e) => setFiles([...e.target.files])}
-                className="block w-full text-sm text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-slate-800 file:text-brand-400 hover:file:bg-slate-700"
-              />
+              <h2 className="text-lg font-semibold">Ajouter des CV</h2>
               <button
                 type="button"
-                onClick={handleUploadAndAnalyze}
-                disabled={busy || !files.length}
-                className="w-full rounded-lg bg-emerald-600 px-6 py-3 font-medium hover:bg-emerald-700 disabled:opacity-50"
+                onClick={() => setVue('classement')}
+                className="text-sm text-slate-400 hover:text-white"
               >
-                Uploader et Analyser
+                Voir le classement
               </button>
             </div>
+            <p className="text-sm text-slate-400">
+              Une même candidature reçue deux fois ne sera comptée qu’une seule fois pour cette
+              offre.
+            </p>
+            <input
+              type="file"
+              accept=".pdf,.docx"
+              multiple
+              onChange={(e) => setFichiers([...e.target.files])}
+              className="block w-full text-sm text-slate-400 file:mr-4 file:rounded-lg file:border-0 file:bg-slate-800 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-brand-400 hover:file:bg-slate-700"
+            />
+            <button
+              type="button"
+              onClick={analyser}
+              disabled={busy || !fichiers.length}
+              className="w-full rounded-lg bg-emerald-600 px-6 py-3 font-medium hover:bg-emerald-700 disabled:opacity-50"
+            >
+              Envoyer et évaluer
+            </button>
           </section>
         )}
 
-        {view === 'dashboard' && (
+        {vue === 'grille' && jobId && (
+          <GrillePage
+            jobId={jobId}
+            classement={data}
+            onRetour={() => setVue('classement')}
+            onRafraichir={fetchResults}
+          />
+        )}
+
+        {vue === 'classement' && (
           <div className="space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <button
                 type="button"
-                onClick={() => setView('home')}
-                className="text-sm text-slate-400 hover:text-white flex items-center"
+                onClick={() => setVue('accueil')}
+                className="text-sm text-slate-400 hover:text-white"
               >
                 ← Retour aux offres
               </button>
-              
               <div className="flex items-center gap-4">
                 <button
                   type="button"
@@ -209,32 +275,37 @@ export default function App() {
                   Rafraîchir
                 </button>
                 <button
-                  onClick={() => setView('upload')}
-                  className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium hover:bg-brand-700 flex items-center gap-2"
+                  type="button"
+                  onClick={() => setVue('upload')}
+                  className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium hover:bg-brand-700"
                 >
-                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                  </svg>
-                  Ajouter un CV
+                  Ajouter des CV
                 </button>
               </div>
             </div>
 
             {loading && !data ? (
-              <div className="text-center py-12 text-slate-400">Chargement des données...</div>
-            ) : data && data.candidates ? (
-              <Dashboard data={data} jobId={jobId} />
+              <p className="py-12 text-center text-slate-400">Chargement…</p>
+            ) : data ? (
+              <Dashboard
+                data={data}
+                jobId={jobId}
+                onConfigurerGrille={() => setVue('grille')}
+                onReevaluer={reprendre}
+              />
             ) : (
-              <div className="text-center py-12 text-slate-400">
-                Aucun candidat analysé pour cette offre.
-              </div>
+              <p className="py-12 text-center text-slate-400">Aucune donnée.</p>
             )}
           </div>
         )}
 
-        {(status || error) && (
-          <div className={`p-4 rounded-lg text-sm font-medium text-center ${error ? 'bg-rose-900/30 text-rose-400' : 'bg-slate-800 text-slate-300'}`}>
-            {error || status}
+        {(statut || error) && (
+          <div
+            className={`rounded-lg p-4 text-center text-sm font-medium ${
+              error ? 'bg-rose-900/30 text-rose-400' : 'bg-slate-800 text-slate-300'
+            }`}
+          >
+            {error || statut}
           </div>
         )}
       </main>

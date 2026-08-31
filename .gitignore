@@ -14,3 +14,20 @@ frontend/dist/
 archive/
 *.pdf
 test_scoring_result*.json
+
+# Donnees candidats - CV reels, quel que soit le format
+cvs_test/
+*.doc
+*.docx
+*.png
+*.jpg
+*.jpeg
+
+# Outils et IDE
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+.ruff_cache/
+.mypy_cache/

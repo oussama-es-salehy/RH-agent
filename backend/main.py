@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.routes_analyze import router as analyze_router
+from api.routes_grille import router as grille_router
 from api.routes_results import router as results_router
 from api.routes_upload import router as upload_router
 from services.supabase_client import db_service
@@ -24,6 +25,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(grille_router)
 app.include_router(results_router)
 app.include_router(upload_router)
 app.include_router(analyze_router)
@@ -59,5 +61,4 @@ async def health():
         "status": "ok",
         "database": mode,
         "supabase_url": settings.supabase_url if db_service.ready else None,
-        "extended_schema": db_service._has_extended_schema if db_service.ready else False,
     }

@@ -1,3 +1,4 @@
+"""Offres, classement et fiches candidat — lecture seule côté scoring."""
 import csv
 import io
 
@@ -5,130 +6,87 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
 from models.job import JobCreate
-from services.job_resolver import resolve_job
-from services.supabase_client import db_service
-from store import memory_store
+from services import repository as repo
 
-router = APIRouter(prefix="/api/jobs", tags=["results"])
+router = APIRouter(prefix="/api/jobs", tags=["offres"])
 
 
 @router.get("")
 def list_jobs():
-    """Liste toutes les offres d'emploi (depuis Supabase ou mémoire)."""
-    if db_service.ready:
-        jobs = db_service.list_all_jobs()
-        # Synchroniser avec la mémoire locale pour les routes analyze
-        for job in jobs:
-            memory_store.register_job(job)
-        return jobs
-    return memory_store.list_jobs()
+    return repo.list_jobs()
 
 
 @router.post("")
 def create_job(body: JobCreate):
-    if db_service.ready:
-        job = db_service.create_job(body.title, body.description)
-        memory_store.register_job(job)
-    else:
-        job = memory_store.create_job(body.title, body.description)
-    return job
+    """Crée l'offre et pose sa grille dans le même geste."""
+    return repo.creer_offre(body.title, body.description, body.criteres, body.seuil)
 
 
 @router.get("/{job_id}")
 def get_job(job_id: str):
-    """Récupère une offre par son ID."""
-    job = resolve_job(job_id)
-    if not job:
+    job = repo.resolve_job(job_id)
+    if job is None:
         raise HTTPException(404, "Offre introuvable")
     return job
 
 
-
 @router.get("/{job_id}/results")
 def get_results(job_id: str):
-    job = resolve_job(job_id)
-    if not job:
+    """
+    Classement recalculé à la lecture depuis les notes brutes et les poids
+    courants. Aucun score n'est lu depuis un cache : il n'y en a pas.
+    """
+    if repo.resolve_job(job_id) is None:
         raise HTTPException(404, "Offre introuvable")
-
-    candidates = (
-        db_service.list_candidates(job_id)
-        if db_service.ready
-        else memory_store.list_candidates(job_id)
-    )
-    if db_service.ready and not candidates:
-        candidates = memory_store.list_candidates(job_id)
-
-    scores = [c.get("score_global") or 0 for c in candidates]
-    avg = sum(scores) / len(scores) if scores else 0
-
-    # Métriques basées sur les statuts pondérés par offre
-    qualifies = sum(1 for c in candidates if c.get("statut") == "Qualifié")
-    a_revoir = sum(1 for c in candidates if c.get("statut") == "À revoir")
-    rejetes = sum(1 for c in candidates if c.get("statut") == "Rejeté")
-
-    # Compat legacy (seuils fixes pour compatibilité frontend existant)
-    compatible = sum(1 for s in scores if s > 75)
-    a_rejeter_legacy = sum(1 for s in scores if s < 50)
-
-    return {
-        "job": job,
-        "metrics": {
-            "total": len(candidates),
-            "score_moyen": round(avg, 1),
-            # Métriques statut (basées sur les seuils par offre)
-            "qualifies": qualifies,
-            "a_revoir": a_revoir,
-            "rejetes": rejetes,
-            # Legacy compat
-            "compatibles": compatible,
-            "a_rejeter": a_rejeter_legacy,
-        },
-        "candidates": candidates,
-    }
+    return repo.classement(job_id)
 
 
 @router.get("/{job_id}/results/{cand_id}")
 def get_candidate_detail(job_id: str, cand_id: str):
-    cand = (
-        db_service.get_candidate(job_id, cand_id)
-        if db_service.ready
-        else memory_store.get_candidate(job_id, cand_id)
-    )
-    if not cand:
-        cand = memory_store.get_candidate(job_id, cand_id)
-    if not cand:
-        raise HTTPException(404, "Candidat introuvable")
-    return cand
+    """
+    Décomposition d'une note, critère par critère.
+
+    Reste accessible pour un dossier sous le seuil ou en échec : c'est ce
+    qui permet d'expliquer pourquoi un candidat n'a pas été retenu.
+    """
+    detail = repo.fiche(job_id, cand_id)
+    if detail is None:
+        raise HTTPException(404, "Candidature introuvable")
+    return detail
 
 
 @router.get("/{job_id}/export")
 def export_csv(job_id: str):
     data = get_results(job_id)
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow([
-        "name", "email", "telephone", "score_global", "statut",
-        "tag", "recommandation", "dernier_diplome", "annees_experience",
-        "langues", "competences", "justification",
-    ])
-    for c in data["candidates"]:
-        writer.writerow([
-            c.get("name"),
-            c.get("email"),
-            c.get("telephone"),
-            c.get("score_global"),
-            c.get("statut"),
-            c.get("tag"),
-            c.get("recommandation"),
-            c.get("dernier_diplome"),
-            c.get("annees_experience"),
-            ", ".join(c.get("langues_detectees") or []),
-            ", ".join(c.get("competences_detectees") or []),
-            c.get("justification") or c.get("summary"),
-        ])
-    output.seek(0)
+    criteres = data["criteres"]
+
+    sortie = io.StringIO()
+    w = csv.writer(sortie)
+    w.writerow(
+        ["nom", "email", "telephone", "etat", "score", "statut"]
+        + [f"{c['libelle']} (/100)" for c in criteres]
+        + ["criteres_manquants", "derniere_erreur"]
+    )
+    for c in data["candidatures"]:
+        notes = {d["cle"]: d["note"] for d in c["detail"]}
+        w.writerow(
+            [
+                c.get("nom"),
+                c.get("email"),
+                c.get("telephone"),
+                c.get("etat"),
+                c.get("score"),
+                c.get("statut"),
+            ]
+            + [notes.get(cr["cle"], "") for cr in criteres]
+            + [
+                ", ".join(c.get("criteres_manquants") or []),
+                c.get("derniere_erreur") or "",
+            ]
+        )
+    sortie.seek(0)
     return StreamingResponse(
-        iter([output.getvalue()]),
+        iter([sortie.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=job_{job_id}_results.csv"},
+        headers={"Content-Disposition": f"attachment; filename=offre_{job_id}.csv"},
     )

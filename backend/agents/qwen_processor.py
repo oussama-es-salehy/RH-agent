@@ -1,9 +1,9 @@
 """
 Prompts système.
 
-Seule l'analyse de fiche de poste subsiste : le scoring des CV est piloté par
-les critères pondérés de agents/scoring_config.py, dont le prompt est construit
-dynamiquement dans agents/single_shot.py.
+Seule l'analyse de fiche de poste subsiste : l'évaluation des CV est pilotée par
+la grille de l'offre, dont le prompt est construit dynamiquement dans
+agents/evaluator.py à partir des critères définis par le recruteur.
 """
 
 SYSTEM_PROMPTS = {
